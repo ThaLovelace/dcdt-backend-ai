@@ -10,3 +10,4 @@ opencv-python-headless
 torch
 torchvision
 huggingface_hub
+timm
