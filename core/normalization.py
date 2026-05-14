@@ -39,12 +39,19 @@ def _threshold_k2(age: int) -> float:
     reflecting population-level norms for older adults.  The lower bound of
     **0.5 cm/s** prevents over-triggering at extreme ages.
 
-    BUG-002 FIX: Previous formula used max(0.3, 1.2-(0.005*age)) which had
-    a wrong baseline (0.3 vs 0.5), wrong intercept (1.2 vs 3.0), wrong slope
-    (0.005 vs 0.03), and wrong age anchor (age vs age-60).
+    BUG-03 FIX: Added type guard to ensure ``age`` is always treated as
+    ``int``.  When the API receives age as a JSON number without a decimal
+    point it is parsed as int by Pydantic, but defensive casting prevents
+    silent failures if the value arrives as a string or float from an
+    upstream data-entry error.
 
     References: Müller et al. (2019).
     """
+    # BUG-03 FIX: Force int to prevent float drift in arithmetic
+    # (e.g. age="80" from a misconfigured client would silently evaluate
+    # the formula with a string, returning 3.0 regardless of age).
+    if not isinstance(age, int):
+        age = int(age)
     age_above_60 = max(0, age - 60)
     raw = 3.0 - (0.03 * age_above_60)
     return max(0.5, raw)
@@ -61,13 +68,11 @@ def _threshold_k4(age: int) -> float:
     Increases by 3.0 % per decade past age 60; clamped to a minimum of 40 %.
     Below age 60 the step term is zero so the threshold is a flat 40 %.
 
-    BUG-003 FIX: Previous formula used 25.0 + (0.2 * max(age, 30)) which had
-    wrong baseline (25 vs 40), wrong slope (0.2/year vs 3.0/decade), wrong
-    age anchor (age/30 vs decade steps past 60), and produced values far above
-    the clinical spec for middle-aged patients.
-
     References: Souillard-Mandar et al. (2016).
     """
+    # BUG-03 FIX: Defensive int cast (mirrors _threshold_k2 guard above).
+    if not isinstance(age, int):
+        age = int(age)
     decades_past_60 = max(0, math.floor((age - 60) / 10))
     return 40.0 + (3.0 * decades_past_60)
 
@@ -85,6 +90,9 @@ def _threshold_k5(age: int) -> float:
     References: Penney et al. (2011a) via Davis et al. (2014);
                 Dion et al. (2020); Wiggins et al. (2021).
     """
+    # BUG-03 FIX: Defensive int cast.
+    if not isinstance(age, int):
+        age = int(age)
     decades = max(0, math.floor((age - 60) / 10))
     return 8000.0 + (1500.0 * decades)
 
@@ -122,6 +130,12 @@ def get_dynamic_thresholds(age: int) -> dict:
                 "K5_pfhl_ms"          : float,  # age-adjusted
             }
     """
+    # BUG-03 FIX: Defensive int cast at the entry point so that all
+    # downstream _threshold_* helpers receive a guaranteed int even if
+    # the caller passes a float or numeric string.
+    if not isinstance(age, int):
+        age = int(age)
+
     if age <= 0:
         effective_age = 30
     else:
