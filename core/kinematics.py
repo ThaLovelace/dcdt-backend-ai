@@ -707,21 +707,36 @@ def _compute_k5_pre_first_hand_latency(
             flags.append(K5_SEGMENTATION_FAILED_FLAG)
             return None, seg_log
 
-        # BUG-06 FIX: Append K5_FALLBACK_USED_FLAG here (fallback path),
-        # not K5_SEGMENTATION_FAILED — the fallback is a valid recovery.
+        # Append the fallback flag; K5_SEGMENTATION_FAILED must NOT be
+        # appended on this path — the fallback is a valid recovery.
+        # The old code fell through to the t_digit_end search with
+        # classifications still containing is_hand=False for promoted
+        # strokes, so t_digit_end was always None and the failure flag
+        # was appended even though a hand candidate had been found.
         flags.append(K5_FALLBACK_USED_FLAG)
+
+        # Patch seg_log for the audit trail.
+        candidate_id_set = set(candidate_ids)
         for entry in seg_log:
-            if entry["stroke_id"] in candidate_ids:
+            if entry["stroke_id"] in candidate_id_set:
                 entry["classified_as_hand"] = True
                 entry["fallback_promoted"]  = True
-        # Re-derive first_hand_index: use the best candidate (candidate_ids[0]
-        # is closest to centre / longest arc) rather than the first sid found
-        # in classifications order, which could be a digit stroke.
-        best_candidate = candidate_ids[0]
-        for idx, (sid, _, _, _) in enumerate(classifications):
-            if sid == best_candidate:
-                first_hand_index = idx
-                break
+
+        # CRITICAL FIX: rebuild classifications so the t_digit_end backward
+        # scan sees promoted strokes as is_hand=True.  Without this, every
+        # promoted stroke still has is_hand=False in the tuple, the scan
+        # finds no digit boundary, t_digit_end stays None, and
+        # K5_SEGMENTATION_FAILED is appended despite a hand being found.
+        classifications = [
+            (sid, True if sid in candidate_id_set else is_hand, t_s, t_e)
+            for sid, is_hand, t_s, t_e in classifications
+        ]
+
+        # Re-derive hand_indices and first_hand_index from the patched list.
+        hand_indices = [
+            i for i, (_, is_hand, _, _) in enumerate(classifications) if is_hand
+        ]
+        first_hand_index = hand_indices[0] if hand_indices else None
 
     if first_hand_index is None:
         flags.append(K5_SEGMENTATION_FAILED_FLAG)
@@ -730,7 +745,7 @@ def _compute_k5_pre_first_hand_latency(
     # PFHL = t_hand_start − t_digit_end
     # where t_hand_start is the timestamp of the FIRST point of the first
     # classified hand stroke, and t_digit_end is the timestamp of the LAST
-    # point of the last digit stroke that precedes it.
+    # point of the last digit stroke that precedes it in drawing order.
     t_hand_start = classifications[first_hand_index][2]   # t_start of first hand stroke
 
     t_digit_end: float | None = None
@@ -741,6 +756,7 @@ def _compute_k5_pre_first_hand_latency(
             break
 
     if t_digit_end is None:
+        # No digit precedes the first hand in drawing order — genuine failure.
         flags.append(K5_SEGMENTATION_FAILED_FLAG)
         return None, seg_log
 
