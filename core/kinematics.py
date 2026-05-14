@@ -349,13 +349,17 @@ def _stroke_is_clock_hand(
     center_x:         float,
     center_y:         float,
     threshold_radius: float,
+    canvas_diagonal:  float,
 ) -> bool:
     """
     Multi-feature clock-hand classifier with override rule (spec §3.5.4.4).
 
-    BUG-005 FIX: Previous implementation used only centroid distance, which
-    misclassifies short digit strokes near the centre and long hand strokes
-    whose centroid drifts to the periphery.
+    BUG-01 FIX: ``bbox_diagonal`` is now derived from the true canvas diagonal
+    (passed in as ``canvas_diagonal``) instead of being back-calculated from
+    ``threshold_radius``.  The old derivation
+    (threshold_radius / 0.25 * sqrt(2)) caused the scale reference to collapse
+    when the stroke bounding box was small, making every stroke appear "too
+    short" and forcing a DIGIT classification.
 
     Classification criteria (ALL features evaluated, override rule applied):
 
@@ -366,13 +370,13 @@ def _stroke_is_clock_hand(
         any point within (threshold_radius * 0.6) of centre  →  hand_vote
 
     Feature 3 — Arc length (relative to canvas diagonal):
-        arc_length >= 0.15 * bbox_diagonal  →  hand_vote
-        arc_length <  0.05 * bbox_diagonal  →  digit_vote  (short tick/mark)
+        arc_length >= 0.15 * canvas_diagonal  →  hand_vote
+        arc_length <  0.05 * canvas_diagonal  →  digit_vote  (short tick/mark)
 
     Override rule (spec §3.5.4.4, note on segmentation):
-        • If arc_length < 0.04 * bbox_diagonal  →  force DIGIT regardless of votes
+        • If arc_length < 0.04 * canvas_diagonal  →  force DIGIT regardless of votes
           (protects against tiny pen-down artefacts being promoted as hands)
-        • If feature-2 fires AND arc_length >= 0.20 * bbox_diagonal  →  force HAND
+        • If feature-2 fires AND arc_length >= 0.20 * canvas_diagonal  →  force HAND
           (a long stroke passing through the centre is almost certainly a hand)
 
     A stroke is classified as a hand when hand_votes >= 2 out of 3 features
@@ -393,10 +397,9 @@ def _stroke_is_clock_hand(
         dy = points[i].y - points[i - 1].y
         arc_px += math.sqrt(dx * dx + dy * dy)
 
-    # Canvas diagonal (proxy for scale); threshold_radius is already 25 % of
-    # min(bbox_w, bbox_h), so bbox_diagonal ≈ threshold_radius / 0.25 * sqrt(2).
-    # We keep the scale factor relative to threshold_radius for robustness.
-    bbox_diagonal = threshold_radius / 0.25 * math.sqrt(2)
+    # BUG-01 FIX: Use true canvas diagonal (passed in) rather than back-calculating
+    # from threshold_radius. The old formula (threshold_radius / 0.25 * sqrt(2))
+    # was only accurate when bbox == canvas, which is rarely the case in practice.
 
     # --- Feature votes ---------------------------------------------------
     # Feature 1: centroid proximity
@@ -410,20 +413,20 @@ def _stroke_is_clock_hand(
     )
 
     # Feature 3: arc length relative to canvas diagonal
-    if arc_px >= 0.15 * bbox_diagonal:
+    if arc_px >= 0.15 * canvas_diagonal:
         f3_hand = True
-    elif arc_px < 0.05 * bbox_diagonal:
+    elif arc_px < 0.05 * canvas_diagonal:
         f3_hand = False
     else:
         f3_hand = None  # neutral — no vote cast
 
     # --- Override rules (applied before majority vote) -------------------
     # Hard digit override: stroke too short to be a hand
-    if arc_px < 0.04 * bbox_diagonal:
+    if arc_px < 0.04 * canvas_diagonal:
         return False
 
     # Hard hand override: long stroke passing through centre
-    if f2_hand and arc_px >= 0.20 * bbox_diagonal:
+    if f2_hand and arc_px >= 0.20 * canvas_diagonal:
         return True
 
     # --- Majority vote (hand_votes >= 2) ---------------------------------
@@ -439,9 +442,27 @@ def _compute_k5_pre_first_hand_latency(
     strokes_dict:      dict[int, list["StrokePoint"]],
     sorted_stroke_ids: list[int],
     flags:             list[str],
+    canvas_width:      float = 800.0,
+    canvas_height:     float = 800.0,
 ) -> tuple[float | None, list[dict]]:
     """
     Compute K5: time between the last digit stroke and the first hand stroke.
+
+    BUG-01 FIX: Added ``canvas_width`` and ``canvas_height`` parameters.
+    The clock centre and threshold_radius are now derived from the canvas
+    dimensions rather than the bounding box of the drawn strokes.  When
+    strokes are sparse (e.g. only a few digits drawn near one corner), the
+    old bounding-box centre and radius were grossly wrong, causing every
+    stroke to be classified as a digit and producing K5_SEGMENTATION_FAILED.
+
+    BUG-06 FIX: Drawing-order anomaly check is now performed BEFORE the
+    segmentation-failed guard.  Previously, a failed segmentation would
+    short-circuit the function before the DRAWING_ORDER_ANOMALY flag could
+    be appended.  The corrected ordering is:
+        1. Classify all strokes
+        2. Check drawing order (hand drawn before digits → anomaly)
+        3. Attempt fallback if no hand detected
+        4. Append K5_SEGMENTATION_FAILED only as a last resort
 
     Returns a tuple of (latency_ms, seg_log) for compatibility with the
     audit-log contract expected by the orchestrator and any diagnostic routes.
@@ -461,15 +482,18 @@ def _compute_k5_pre_first_hand_latency(
         flags.append(K5_SEGMENTATION_FAILED_FLAG)
         return None, seg_log
 
-    min_x, max_x, min_y, max_y = _compute_bounding_box(all_points)
-    center_x = (min_x + max_x) / 2.0
-    center_y = (min_y + max_y) / 2.0
+    # BUG-01 FIX: Use canvas centre (fixed) instead of bounding-box centre
+    # (variable). Canvas centre is always the geometric centre of the clock
+    # face regardless of how many strokes the patient has drawn so far.
+    center_x = canvas_width / 2.0
+    center_y = canvas_height / 2.0
 
-    bbox_w           = max_x - min_x
-    bbox_h           = max_y - min_y
-    # Use max dimension so a degenerate axis (e.g. all points share the same y)
-    # doesn't collapse the scale reference to zero.
-    threshold_radius = max(0.25 * max(bbox_w, bbox_h), 1.0)
+    # BUG-01 FIX: Derive threshold_radius from canvas size, not stroke bbox.
+    # Using 20% of the shorter canvas dimension with a hard floor of 50 px
+    # ensures the centre zone is large enough to capture hand strokes even
+    # when the patient draws compactly.
+    canvas_diagonal = math.sqrt(canvas_width ** 2 + canvas_height ** 2)
+    threshold_radius = max(0.20 * min(canvas_width, canvas_height), 50.0)
 
     classifications: list[tuple[int, bool, float, float]] = []
     for sid in sorted_stroke_ids:
@@ -478,7 +502,11 @@ def _compute_k5_pre_first_hand_latency(
             continue
         t_start = pts[0].t
         t_end   = pts[-1].t
-        is_hand = _stroke_is_clock_hand(pts, center_x, center_y, threshold_radius)
+        # BUG-01 FIX: Pass canvas_diagonal to the classifier instead of
+        # letting it back-calculate a proxy from threshold_radius.
+        is_hand = _stroke_is_clock_hand(
+            pts, center_x, center_y, threshold_radius, canvas_diagonal
+        )
         classifications.append((sid, is_hand, t_start, t_end))
         seg_log.append({
             "stroke_id":          sid,
@@ -490,11 +518,23 @@ def _compute_k5_pre_first_hand_latency(
         flags.append(K5_SEGMENTATION_FAILED_FLAG)
         return None, seg_log
 
-    first_hand_index: int | None = None
-    for idx, (_, is_hand, _, _) in enumerate(classifications):
-        if is_hand:
-            first_hand_index = idx
-            break
+    # BUG-06 FIX: Resolve hand/digit index sets BEFORE checking for
+    # segmentation failure so that DRAWING_ORDER_ANOMALY can be raised
+    # even when the normal hand-detection path fails.
+    hand_indices  = [i for i, (_, is_hand, _, _) in enumerate(classifications) if is_hand]
+    digit_indices = [i for i, (_, is_hand, _, _) in enumerate(classifications) if not is_hand]
+
+    # BUG-06 FIX: Check drawing order anomaly (hand drawn before all digits)
+    # BEFORE falling through to the segmentation-failed path.
+    if hand_indices and digit_indices:
+        first_hand_idx  = min(hand_indices)
+        first_digit_idx = min(digit_indices)
+        if first_hand_idx < first_digit_idx:
+            # Clock hand was drawn before any digit → drawing order anomaly
+            flags.append(DRAWING_ORDER_ANOMALY_FLAG)
+            return 0.0, seg_log
+
+    first_hand_index: int | None = hand_indices[0] if hand_indices else None
 
     # Fallback: use the two longest strokes when no hand was detected.
     # If arc lengths are tied (e.g. all zero in degenerate test data),
@@ -522,6 +562,9 @@ def _compute_k5_pre_first_hand_latency(
         if not candidate_ids:
             flags.append(K5_SEGMENTATION_FAILED_FLAG)
             return None, seg_log
+
+        # BUG-06 FIX: Append K5_FALLBACK_USED_FLAG here (fallback path),
+        # not K5_SEGMENTATION_FAILED — the fallback is a valid recovery.
         flags.append(K5_FALLBACK_USED_FLAG)
         for entry in seg_log:
             if entry["stroke_id"] in candidate_ids:
@@ -540,13 +583,10 @@ def _compute_k5_pre_first_hand_latency(
         flags.append(K5_SEGMENTATION_FAILED_FLAG)
         return None, seg_log
 
-    # BUG-004 FIX: PFHL is defined as:
-    #   PFHL = t_hand_start − t_digit_end
+    # PFHL = t_hand_start − t_digit_end
     # where t_hand_start is the timestamp of the FIRST point of the first
     # classified hand stroke, and t_digit_end is the timestamp of the LAST
     # point of the last digit stroke that precedes it.
-    # The old (wrong) approach anchored to session/global start which caused
-    # latency values to accumulate all preceding drawing time.
     t_hand_start = classifications[first_hand_index][2]   # t_start of first hand stroke
 
     t_digit_end: float | None = None
@@ -563,6 +603,8 @@ def _compute_k5_pre_first_hand_latency(
     latency_ms = t_hand_start - t_digit_end  # PFHL = t_hand_start − t_digit_end
 
     if latency_ms < 0:
+        # Negative latency means hand was drawn before the digit that precedes
+        # it in time — a drawing-order anomaly caught at the latency stage.
         flags.append(DRAWING_ORDER_ANOMALY_FLAG)
         return 0.0, seg_log
 
@@ -578,6 +620,8 @@ def extract_all_features(
     processed_summary:  dict,
     device_dpi:         float,
     pressure_supported: bool,
+    canvas_width:       float = 800.0,
+    canvas_height:      float = 800.0,
 ) -> dict:
     """
     Orchestrate K1–K5 extraction and return a unified feature dict.
@@ -585,6 +629,17 @@ def extract_all_features(
     K1 now uses ``stiff_x`` / ``stiff_y`` (Trajectory B) from
     ``processed_summary`` as the reference for RMS tremor measurement.
     K2 uses ``path_length_px`` which is pre-computed from Trajectory A.
+
+    BUG-01 FIX: ``canvas_width`` and ``canvas_height`` are forwarded to
+    ``_compute_k5_pre_first_hand_latency`` so the K5 classifier can use
+    the true canvas dimensions rather than the stroke bounding box.
+
+    BUG-02 FIX: ``sorted_stroke_ids`` is now sorted by the timestamp of
+    each stroke's first point (``strokes_dict[sid][0].t``) rather than
+    by raw stroke ID.  Apple Pencil stroke IDs are not guaranteed to be
+    monotonically ordered by draw time, which previously caused P_first
+    and P_last to be assigned to the wrong strokes and inverted the K3
+    decrement ratio logic.
     """
     flags: list[str] = []
 
@@ -606,7 +661,16 @@ def extract_all_features(
     strokes_dict: dict[int, list["StrokePoint"]] = {}
     for pt in raw_strokes:
         strokes_dict.setdefault(pt.id, []).append(pt)
-    sorted_stroke_ids = sorted(strokes_dict.keys())
+
+    # BUG-02 FIX: Sort stroke IDs by the timestamp of each stroke's first
+    # point, not by the numeric stroke ID.  On Apple Pencil, stroke IDs
+    # are not guaranteed to reflect drawing order; sorting by t ensures
+    # that P_first and P_last in compute_k3_pressure() refer to the
+    # chronologically first and last strokes respectively.
+    sorted_stroke_ids = sorted(
+        strokes_dict.keys(),
+        key=lambda sid: strokes_dict[sid][0].t
+    )
 
     # --- K1: RMS tremor (raw vs Trajectory B / stiff reference) ---------
     k1_rms_values: list[float] = []
@@ -637,11 +701,18 @@ def extract_all_features(
     if not pressure_supported:
         flags.append(PRESSURE_NOT_SUPPORTED_FLAG)
 
+    # BUG-02 FIX: sorted_stroke_ids now sorted by timestamp (above).
+    # compute_k3_pressure uses sorted_stroke_ids[0] as P_first and [-1]
+    # as P_last, so the correct chronological order is essential here.
     k3_result   = compute_k3_pressure(strokes_dict, sorted_stroke_ids, pressure_supported)
     k3_avg      = k3_result["P_avg"]
     k3_decrement: float | None = None
     if k3_result["P_first"] is not None and k3_result["P_last"] is not None:
         if k3_result["P_first"] > 0:
+            # BUG-02 FIX: ratio = P_last / P_first (confirmed correct formula).
+            # A ratio < 0.70 means the patient pressed lighter at the end
+            # (fatigue). This formula was correct; the real bug was the
+            # unsorted stroke IDs above causing P_first/P_last to be swapped.
             k3_decrement = k3_result["P_last"] / k3_result["P_first"]
 
     # --- K4: %ThinkTime -------------------------------------------------
@@ -649,8 +720,11 @@ def extract_all_features(
     k4_pct_think    = k4_result["pct_think_time"] if k4_result is not None else None
 
     # --- K5: PFHL -------------------------------------------------------
+    # BUG-01 FIX: Forward canvas dimensions to the K5 function.
     k5_pfhl_ms, seg_log = _compute_k5_pre_first_hand_latency(
-        strokes_dict, sorted_stroke_ids, flags
+        strokes_dict, sorted_stroke_ids, flags,
+        canvas_width=canvas_width,
+        canvas_height=canvas_height,
     )
     if k5_pfhl_ms is None and K5_SEGMENTATION_FAILED_FLAG not in flags:
         flags.append(K5_SEGMENTATION_FAILED_FLAG)
