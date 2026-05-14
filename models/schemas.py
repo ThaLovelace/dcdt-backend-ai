@@ -37,6 +37,11 @@ class AnalysisRequest(BaseModel):
     patient_age     : Used to compute age-adjusted dynamic thresholds.
     education_years : Used to trigger the Education Bias Warning.
     device_dpi      : Hardware screen resolution for physical normalisation.
+    canvas_width    : Drawing canvas width in pixels (BUG-01 FIX — required
+                      for K5 clock-hand segmentation to use a stable centre
+                      and scale reference independent of stroke bounding box).
+    canvas_height   : Drawing canvas height in pixels (BUG-01 FIX — same
+                      rationale as canvas_width).
     """
 
     strokes:         list[StrokePoint]
@@ -44,6 +49,21 @@ class AnalysisRequest(BaseModel):
     patient_age:     int   = Field(..., ge=0, description="Age in years")
     education_years: int   = Field(..., ge=0, description="Years of formal education")
     device_dpi:      float = Field(..., gt=0, description="Device pixels per inch")
+
+    # BUG-01 FIX: canvas dimensions are now part of the API contract.
+    # Default values of 800×800 match the reference frontend implementation
+    # so that existing clients that have not yet been updated continue to
+    # work (with slightly degraded K5 accuracy on non-square canvases).
+    canvas_width:    float = Field(
+        default=800.0,
+        gt=0,
+        description="Canvas width in pixels (used for K5 clock-hand segmentation centre)"
+    )
+    canvas_height:   float = Field(
+        default=800.0,
+        gt=0,
+        description="Canvas height in pixels (used for K5 clock-hand segmentation centre)"
+    )
 
 
 # ---------------------------------------------------------------------------
