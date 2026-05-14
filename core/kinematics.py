@@ -348,92 +348,234 @@ def _stroke_is_clock_hand(
     points:           list["StrokePoint"],
     center_x:         float,
     center_y:         float,
-    threshold_radius: float,
+    clock_radius:     float,
     canvas_diagonal:  float,
 ) -> bool:
     """
-    Multi-feature clock-hand classifier with override rule (spec §3.5.4.4).
+    Multi-gate clock-hand classifier (spec §3.5.4.4, revised).
 
-    BUG-01 FIX: ``bbox_diagonal`` is now derived from the true canvas diagonal
-    (passed in as ``canvas_diagonal``) instead of being back-calculated from
-    ``threshold_radius``.  The old derivation
-    (threshold_radius / 0.25 * sqrt(2)) caused the scale reference to collapse
-    when the stroke bounding box was small, making every stroke appear "too
-    short" and forcing a DIGIT classification.
+    The previous implementation used centroid proximity, centre-zone pass-
+    through, and arc length as its three features.  All three of those signals
+    are ambiguous when applied to the clock face circle: the circle's centroid
+    sits at the canvas centre, at least one point on its circumference passes
+    through the centre zone, and its full circumference far exceeds the arc-
+    length threshold.  The result was systematic misclassification of the clock
+    face as a clock hand, producing a spurious DRAWING_ORDER_ANOMALY and
+    failing the entire K5 calculation.
 
-    Classification criteria (ALL features evaluated, override rule applied):
+    Revised architecture
+    --------------------
+    The key insight is that a clock face circle and a clock hand differ
+    fundamentally in *shape*, not just size or position.  A hand is a nearly
+    straight line segment anchored at the clock's hub; a circle is a closed
+    curve whose start and end points are identical.  The revision encodes shape
+    directly through a ``straightness ratio`` (endpoint displacement / arc
+    length) and replaces the ambiguous centroid vote with an endpoint proximity
+    vote that tests whether one *end* of the stroke is near the clock's pivot.
 
-    Feature 1 — Centroid proximity:
-        centroid distance to canvas centre <= threshold_radius  →  hand_vote
+    Decision pipeline
+    -----------------
 
-    Feature 2 — Stroke passes through centre zone:
-        any point within (threshold_radius * 0.6) of centre  →  hand_vote
+    Gate 1 — Absolute length exclusion (unchanged from previous):
+        arc_length < 0.04 × canvas_diagonal  →  DIGIT immediately.
+        Eliminates accidental pen-down artefacts before any geometry is
+        computed.
 
-    Feature 3 — Arc length (relative to canvas diagonal):
-        arc_length >= 0.15 * canvas_diagonal  →  hand_vote
-        arc_length <  0.05 * canvas_diagonal  →  digit_vote  (short tick/mark)
+    Gate 2 — Straightness hard exclusion (new):
+        Compute::
 
-    Override rule (spec §3.5.4.4, note on segmentation):
-        • If arc_length < 0.04 * canvas_diagonal  →  force DIGIT regardless of votes
-          (protects against tiny pen-down artefacts being promoted as hands)
-        • If feature-2 fires AND arc_length >= 0.20 * canvas_diagonal  →  force HAND
-          (a long stroke passing through the centre is almost certainly a hand)
+            displacement = distance(points[0], points[-1])
+            straightness = displacement / arc_length          (clamped to [0, 1])
 
-    A stroke is classified as a hand when hand_votes >= 2 out of 3 features
-    (majority vote), subject to the override rules above.
+        If straightness < 0.25  →  DIGIT immediately.
+
+        A complete clock-face circle scores ≈ 0.0 (endpoints identical).
+        Digits curve and loop back, scoring ≈ 0.05–0.20.
+        A clock hand, even a tremor-affected one, scores ≈ 0.75–1.0.
+        The 0.25 threshold provides a generous margin for severely shaky
+        strokes while still catching every closed or nearly-closed curve.
+
+        This single gate is sufficient to eliminate the clock-face
+        misclassification regardless of how the other features vote.
+
+    Scored features (0–3 votes, majority ≥ 2 required):
+
+    Feature A — Endpoint proximity to clock centre (new):
+        min(distance(start, centre), distance(end, centre)) ≤ 0.20 × clock_radius
+        →  hand_vote.
+
+        Clock hands are anchored at the hub; the minute or hour hand must
+        start (or end) very close to the centre pivot.  Neither the clock face
+        nor any digit has an endpoint near the canvas centre.
+
+    Feature B — Straightness score (continuous version of Gate 2):
+        straightness ≥ 0.75  →  hand_vote.
+        Provides a second linearity signal that is independent of position.
+        The same ratio already computed for Gate 2 is reused — no extra work.
+
+    Feature C — Bounding-box aspect ratio (new):
+        long_side / short_side ≥ 1.8  →  hand_vote.
+
+        Clock hands span a large distance in one axis relative to the other.
+        Digits and circles occupy roughly square bounding boxes.
+
+        Edge case: if short_side < 5 px (a stroke drawn almost perfectly
+        vertically or horizontally) the ratio is ill-conditioned.  In that
+        case Feature C abstains (neutral vote) rather than forcing a false
+        DIGIT classification.
+
+    Strong-hand override (replaces old centre-pass + arc override):
+        Feature A fires  AND  straightness ≥ 0.80  →  HAND immediately.
+
+        These two conditions together are near-certain identification: the
+        stroke is straight AND one endpoint is at the pivot.  The old override
+        (centre-zone pass-through + long arc) fired on the clock face; this
+        one cannot, because the circle fails straightness ≥ 0.80.
+
+    Majority vote:
+        hand_votes ≥ 2 of 3  →  HAND; otherwise  →  DIGIT.
+        Feature C may abstain without penalty.
+
+    Parameters
+    ----------
+    points:
+        Raw points of one stroke, in drawing order.
+    center_x, center_y:
+        Canvas centre coordinates (canvas_width / 2, canvas_height / 2).
+    clock_radius:
+        Estimated radius of the clock face in pixels.  Derived from canvas
+        dimensions by the caller as ``0.40 × min(canvas_width, canvas_height)``.
+        Used exclusively for the Feature A endpoint-proximity test.
+    canvas_diagonal:
+        True canvas diagonal in pixels (``sqrt(w² + h²)``).  Used for the
+        arc-length gate thresholds.
+
+    Returns
+    -------
+    bool
+        ``True`` if the stroke is classified as a clock hand, ``False`` if
+        it is classified as a digit, arc, or other non-hand element.
     """
     if not points:
         return False
 
-    # --- Geometry helpers ------------------------------------------------
-    centroid_x = sum(pt.x for pt in points) / len(points)
-    centroid_y = sum(pt.y for pt in points) / len(points)
-    centroid_dist = math.sqrt((centroid_x - center_x) ** 2 + (centroid_y - center_y) ** 2)
+    # ------------------------------------------------------------------
+    # Geometry pre-computation (shared across gates and features)
+    # ------------------------------------------------------------------
 
-    # Arc length of this stroke
+    # Arc length — cumulative Euclidean distance between consecutive points.
     arc_px = 0.0
     for i in range(1, len(points)):
         dx = points[i].x - points[i - 1].x
         dy = points[i].y - points[i - 1].y
         arc_px += math.sqrt(dx * dx + dy * dy)
 
-    # BUG-01 FIX: Use true canvas diagonal (passed in) rather than back-calculating
-    # from threshold_radius. The old formula (threshold_radius / 0.25 * sqrt(2))
-    # was only accurate when bbox == canvas, which is rarely the case in practice.
+    # Displacement — straight-line distance from first to last point.
+    # Represents how far the pen actually "travelled" across the canvas,
+    # ignoring any curvature along the way.
+    disp_dx = points[-1].x - points[0].x
+    disp_dy = points[-1].y - points[0].y
+    displacement = math.sqrt(disp_dx * disp_dx + disp_dy * disp_dy)
 
-    # --- Feature votes ---------------------------------------------------
-    # Feature 1: centroid proximity
-    f1_hand = centroid_dist <= threshold_radius
+    # Straightness ratio ∈ [0, 1].
+    # 1.0 = perfectly straight; 0.0 = closed curve (start == end).
+    # Guard against zero arc_px (single-point stroke handled above via `not points`,
+    # but a stroke of two identical points would give arc_px == 0).
+    straightness = displacement / arc_px if arc_px > 0.0 else 0.0
 
-    # Feature 2: passes through centre zone
-    centre_zone_r = threshold_radius * 0.6
-    f2_hand = any(
-        math.sqrt((pt.x - center_x) ** 2 + (pt.y - center_y) ** 2) <= centre_zone_r
-        for pt in points
-    )
-
-    # Feature 3: arc length relative to canvas diagonal
-    if arc_px >= 0.15 * canvas_diagonal:
-        f3_hand = True
-    elif arc_px < 0.05 * canvas_diagonal:
-        f3_hand = False
-    else:
-        f3_hand = None  # neutral — no vote cast
-
-    # --- Override rules (applied before majority vote) -------------------
-    # Hard digit override: stroke too short to be a hand
+    # ------------------------------------------------------------------
+    # Gate 1 — Absolute length exclusion
+    # ------------------------------------------------------------------
+    # Tiny artefacts (accidental taps, pen-hover events that leaked through)
+    # are eliminated immediately.  0.04 × canvas_diagonal is ~45 px on an
+    # 800 × 800 canvas — well below any intentional hand stroke.
     if arc_px < 0.04 * canvas_diagonal:
         return False
 
-    # Hard hand override: long stroke passing through centre
-    if f2_hand and arc_px >= 0.20 * canvas_diagonal:
+    # ------------------------------------------------------------------
+    # Gate 2 — Straightness hard exclusion  (the clock-face killer)
+    # ------------------------------------------------------------------
+    # A clock face circle: endpoints nearly identical  →  straightness ≈ 0.0.
+    # Digits (8, 6, 0, …): curve back on themselves  →  straightness ≈ 0.05–0.20.
+    # Clock hands: nearly straight lines            →  straightness ≈ 0.75–1.0.
+    # Threshold of 0.25 gives generous margin for shaky drawing while
+    # eliminating every closed or near-closed curve.
+    if straightness < 0.25:
+        return False
+
+    # ------------------------------------------------------------------
+    # Feature A — Endpoint proximity to clock centre
+    # ------------------------------------------------------------------
+    # A clock hand must be anchored at the hub.  Test both endpoints and
+    # take the closer one; either the "tail" (start) or "tip-to-pivot"
+    # (end) direction of drawing is accepted.
+    dist_start = math.sqrt(
+        (points[0].x - center_x) ** 2 + (points[0].y - center_y) ** 2
+    )
+    dist_end = math.sqrt(
+        (points[-1].x - center_x) ** 2 + (points[-1].y - center_y) ** 2
+    )
+    min_endpoint_dist = min(dist_start, dist_end)
+
+    # 0.20 × clock_radius is the acceptance zone at the pivot.
+    # For a 160 px radius clock this is 32 px — tight enough to exclude
+    # digits but forgiving of imprecise drawing.
+    fa_hand: bool = min_endpoint_dist <= 0.20 * clock_radius
+
+    # ------------------------------------------------------------------
+    # Feature B — Straightness score (continuous reuse of Gate 2 value)
+    # ------------------------------------------------------------------
+    # The same ratio already computed for Gate 2.  Here it is used as a
+    # scored feature rather than a binary gate.  Threshold 0.75 accepts
+    # moderately curved hand strokes while rejecting partial arcs.
+    fb_hand: bool = straightness >= 0.75
+
+    # ------------------------------------------------------------------
+    # Feature C — Bounding-box aspect ratio
+    # ------------------------------------------------------------------
+    # Clock hands are elongated; digits and circles are compact.
+    # Compute bounding box extents and derive the elongation ratio.
+    min_x = min(pt.x for pt in points)
+    max_x = max(pt.x for pt in points)
+    min_y = min(pt.y for pt in points)
+    max_y = max(pt.y for pt in points)
+    bbox_w = max_x - min_x
+    bbox_h = max_y - min_y
+
+    long_side  = max(bbox_w, bbox_h)
+    short_side = min(bbox_w, bbox_h)
+
+    # Abstain when the short side is near-zero (stroke drawn along a single
+    # axis — perfectly vertical or perfectly horizontal hand).  In this
+    # degenerate case the ratio is ill-conditioned; forcing a vote would
+    # produce a false DIGIT classification for a legitimately straight hand.
+    fc_hand: bool | None
+    if short_side < 5.0:
+        fc_hand = None  # abstain — degenerate bbox, no vote cast
+    elif long_side / short_side >= 1.8:
+        fc_hand = True
+    else:
+        fc_hand = False
+
+    # ------------------------------------------------------------------
+    # Strong-hand override
+    # ------------------------------------------------------------------
+    # Feature A (endpoint at pivot) AND high straightness together
+    # constitute near-certain identification.  This replaces the old
+    # "centre-zone pass-through + long arc" override that incorrectly
+    # fired on the clock face circle.
+    if fa_hand and straightness >= 0.80:
         return True
 
-    # --- Majority vote (hand_votes >= 2) ---------------------------------
+    # ------------------------------------------------------------------
+    # Majority vote  (hand_votes ≥ 2 of up to 3)
+    # ------------------------------------------------------------------
+    # Feature C may abstain without penalty; the vote pool shrinks to 2
+    # in that case (requiring both A and B to agree for a HAND result).
     hand_votes = sum([
-        1 if f1_hand else 0,
-        1 if f2_hand else 0,
-        1 if f3_hand is True else 0,
+        1 if fa_hand          else 0,
+        1 if fb_hand          else 0,
+        1 if fc_hand is True  else 0,
     ])
     return hand_votes >= 2
 
@@ -488,12 +630,16 @@ def _compute_k5_pre_first_hand_latency(
     center_x = canvas_width / 2.0
     center_y = canvas_height / 2.0
 
-    # BUG-01 FIX: Derive threshold_radius from canvas size, not stroke bbox.
-    # Using 20% of the shorter canvas dimension with a hard floor of 50 px
-    # ensures the centre zone is large enough to capture hand strokes even
-    # when the patient draws compactly.
     canvas_diagonal = math.sqrt(canvas_width ** 2 + canvas_height ** 2)
-    threshold_radius = max(0.20 * min(canvas_width, canvas_height), 50.0)
+
+    # clock_radius: estimated radius of the drawn clock face.
+    # Patients are instructed to fill the canvas, so the clock face is
+    # conventionally ~80% of the shorter canvas dimension, giving a radius
+    # of ~40% of that dimension.  A hard floor of 50 px guards against
+    # degenerate canvas sizes in automated test fixtures.
+    # This value is used exclusively by Feature A (endpoint proximity to
+    # the clock's centre pivot) in _stroke_is_clock_hand().
+    clock_radius = max(0.40 * min(canvas_width, canvas_height), 50.0)
 
     classifications: list[tuple[int, bool, float, float]] = []
     for sid in sorted_stroke_ids:
@@ -502,10 +648,8 @@ def _compute_k5_pre_first_hand_latency(
             continue
         t_start = pts[0].t
         t_end   = pts[-1].t
-        # BUG-01 FIX: Pass canvas_diagonal to the classifier instead of
-        # letting it back-calculate a proxy from threshold_radius.
         is_hand = _stroke_is_clock_hand(
-            pts, center_x, center_y, threshold_radius, canvas_diagonal
+            pts, center_x, center_y, clock_radius, canvas_diagonal
         )
         classifications.append((sid, is_hand, t_start, t_end))
         seg_log.append({
