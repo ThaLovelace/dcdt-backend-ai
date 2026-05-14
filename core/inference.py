@@ -148,6 +148,10 @@ def run_real_vit_inference(image_b64: str) -> tuple[bool, float, str, str]:
     """
     Executes the trained ViT model and generates the EigenCAM heatmap.
     Returns: (ai_abnormal_flag, confidence_score, processed_b64, heatmap_b64)
+
+    NOTE: ViT and Grad-CAM logic is fully isolated in vision_bridge.py and
+    xai_engine.py and is NOT affected by any of the BUG-01 through BUG-06
+    fixes, which only touch the kinematic (K1-K5) pipeline.
     """
     if not VIT_MODEL:
         return False, 0.0, "", ""
@@ -178,11 +182,39 @@ def run_real_vit_inference(image_b64: str) -> tuple[bool, float, str, str]:
 # ---------------------------------------------------------------------------
 # Top-level orchestrator
 # ---------------------------------------------------------------------------
-def run_analysis(strokes: list, image_b64: str, age: int, education_years: int, device_dpi: float) -> dict:
+def run_analysis(
+    strokes:         list,
+    image_b64:       str,
+    age:             int,
+    education_years: int,
+    device_dpi:      float,
+    canvas_width:    float = 800.0,
+    canvas_height:   float = 800.0,
+) -> dict:
     """
     Full clinical decision pipeline orchestrator.
     Expects raw payload data, extracts features, and runs clinical logic.
+
+    BUG-01 FIX: ``canvas_width`` and ``canvas_height`` are now accepted as
+    parameters and forwarded to ``extract_all_features`` so that the K5
+    clock-hand classifier uses the true canvas dimensions.
+
+    BUG-03 FIX: Added debug logging for ``age`` and the computed thresholds
+    to make it easy to verify that the age-adjusted K2/K4/K5 thresholds are
+    calculated correctly during QA.  The log line appears in the server
+    console and does not affect the response payload.
     """
+    # BUG-03 FIX: Log age and thresholds so QA can verify age is received
+    # correctly (e.g. int 80, not string "80") and that K2_velocity_cms
+    # equals 2.4 for age=80 as expected from the spec formula.
+    thresholds = get_dynamic_thresholds(age)
+    print(
+        f"[DEBUG BUG-03] age={age!r} (type={type(age).__name__}), "
+        f"K2_threshold={thresholds['K2_velocity_cms']:.4f} cm/s, "
+        f"K4_threshold={thresholds['K4_pct_think_time']:.1f}%, "
+        f"K5_threshold={thresholds['K5_pfhl_ms']:.0f} ms"
+    )
+
     # 1. Kinematics Pre-processing
     pressure_supported = detect_pressure_support(strokes)
     processed_summary = process_strokes(strokes)
@@ -207,21 +239,26 @@ def run_analysis(strokes: list, image_b64: str, age: int, education_years: int, 
             velocity_profile.append(round(length_cm / duration_s, 4))
 
     # 3. Kinematic Feature Extraction (K1-K5)
+    # BUG-01 FIX: Forward canvas_width and canvas_height so K5 uses
+    # stable canvas-based centre/scale rather than stroke bounding box.
     features = extract_all_features(
         raw_strokes=strokes,
         processed_summary=processed_summary,
         device_dpi=device_dpi,
-        pressure_supported=pressure_supported
+        pressure_supported=pressure_supported,
+        canvas_width=canvas_width,
+        canvas_height=canvas_height,
     )
 
     # 4. Dynamic Thresholds & Rules Evaluation
-    thresholds = get_dynamic_thresholds(age)
+    # thresholds already computed above (step BUG-03 debug log)
     k_results = evaluate_k_series(features, thresholds)
 
     motor_abnormal = k_results["K1"] or k_results["K2"] or k_results["K3"]
     cog_abnormal   = k_results["K4"] or k_results["K5"]
     
     # 5. Structural Analysis (Real ViT with Centering & Confidence)
+    # ViT/Grad-CAM pipeline is completely isolated from kinematic fixes.
     ai_abnormal, confidence, processed_b64, heatmap_b64 = run_real_vit_inference(image_b64)
 
     # 6. Final Truth Table and Risk Classification
