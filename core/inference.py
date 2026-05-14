@@ -92,11 +92,45 @@ def evaluate_k_series(features: dict, thresholds: dict) -> dict[str, bool]:
     k2_val = _val("K2_velocity_cms")
     k2 = (k2_val is not None) and (k2_val < thresholds["K2_velocity_cms"])
 
-    # K3 (Joined by OR condition)
+    # K3 — Pressure (Micrographia)
+    #
+    # BUG-02 ROOT CAUSE FIX (v2):
+    # The decrement direction logic (k3_dec_val < 0.70 → trigger) was always
+    # correct, and the sorted_stroke_ids timestamp-sort fix (v1) correctly
+    # ensured P_first/P_last refer to chronological first/last strokes.
+    #
+    # The ACTUAL cause of k3_triggered=True on healthy Apple Pencil draws is
+    # k3_avg_flag firing because K3_PRESSURE_AVG = 0.25 is an absolute
+    # threshold calibrated for mouse/stylus pressure in [0, 1] normalised space,
+    # but the Pointer Events pressure API on Apple Pencil reports normal casual
+    # writing at ~0.15–0.35.  The 0.25 cut-point sits squarely in the healthy
+    # range, producing a false positive on almost every Apple Pencil session.
+    #
+    # RESOLUTION: When the device supports hardware pressure (pressure_supported=True
+    # in features["flags"]), K3 is determined exclusively by the decrement ratio
+    # (P_last / P_first < 0.70), which is a relative, hardware-agnostic metric.
+    # k3_avg_flag is only activated when pressure is NOT supported (e.g. mouse),
+    # where the backend already sets K3_pressure_decrement=None anyway, so the
+    # decrement check would never fire and k3 would always be False without the avg.
+    #
+    # This keeps full backward compatibility with non-pressure devices while
+    # eliminating the false positive on Apple Pencil.
     k3_avg_val = _val("K3_pressure_avg")
     k3_dec_val = _val("K3_pressure_decrement")
-    k3_avg_flag = (k3_avg_val is not None) and (k3_avg_val < thresholds["K3_pressure_avg"])
-    k3_dec_flag = ((k3_dec_val is not None) and (k3_dec_val < thresholds["K3_decrement_ratio"]))
+
+    # k3_avg_flag: only meaningful when hardware pressure is absent (mouse/touch).
+    # When pressure IS supported, P_avg is unreliable as an absolute threshold
+    # because Pointer Events pressure scale varies across hardware manufacturers.
+    pressure_not_supported = "PRESSURE_NOT_SUPPORTED" in features.get("flags", [])
+    if pressure_not_supported:
+        # No hardware pressure → use P_avg as a coarse proxy (decrement will be None)
+        k3_avg_flag = (k3_avg_val is not None) and (k3_avg_val < thresholds["K3_pressure_avg"])
+    else:
+        # Hardware pressure available → decrement ratio is the authoritative metric;
+        # suppress k3_avg_flag to prevent Apple Pencil false positives.
+        k3_avg_flag = False
+
+    k3_dec_flag = (k3_dec_val is not None) and (k3_dec_val < thresholds["K3_decrement_ratio"])
     k3 = k3_avg_flag or k3_dec_flag
 
     # K4
