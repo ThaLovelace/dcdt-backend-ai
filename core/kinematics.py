@@ -568,6 +568,28 @@ def _stroke_is_clock_hand(
         return True
 
     # ------------------------------------------------------------------
+    # Feature A hard requirement for long strokes
+    # ------------------------------------------------------------------
+    # A clock hand is geometrically defined by being anchored at the hub.
+    # Any stroke long enough to plausibly be a hand (arc ≥ 0.10 × diagonal)
+    # but whose nearest endpoint is NOT near the pivot must be a digit, a
+    # partial arc, or a clock-face element drawn away from centre.
+    #
+    # Without this guard, a long diagonal digit stroke (e.g. the numeral
+    # "1" drawn across the clock face) scores FB=Y and FC=Y for a 2/3
+    # majority and is incorrectly promoted as a hand even though neither
+    # of its endpoints is anywhere near the clock's centre pivot.
+    #
+    # Real-data evidence: "Dataset-3" strokes of ~115 px displacement,
+    # drawn at x≈170–272, y≈87–143 on a 600×600 canvas (CX=300, CY=300),
+    # failed FA (nearest endpoint ~133 px from centre, hub zone 48 px) but
+    # passed FB+FC → false HAND.  Making FA mandatory for long strokes
+    # eliminates this class of false positive with no collateral damage to
+    # genuine hand detection (hands always satisfy FA by definition).
+    if arc_px >= 0.10 * canvas_diagonal and not fa_hand:
+        return False
+
+    # ------------------------------------------------------------------
     # Majority vote  (hand_votes ≥ 2 of up to 3)
     # ------------------------------------------------------------------
     # Feature C may abstain without penalty; the vote pool shrinks to 2
